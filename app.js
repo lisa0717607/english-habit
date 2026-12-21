@@ -156,7 +156,7 @@ use('sample').then(s => {
 });
 // 平台的聽寫只有電腦版 Chrome 等少數環境有；沒有的話試試瀏覽器自己的語音辨識（手機 Chrome、Safari 常常可以）
 function makeWebDict(SR) {
-  let rec = null, listening = false, lastReason = '', whole = '';
+  let rec = null, listening = false, lastReason = '', whole = '', alts = new Set();
   const cbs = { p: [], f: [], s: [] };
   const emit = (k, v) => cbs[k].forEach(f => { try { f(v); } catch (e) {} });
   const droid = /Android/i.test(navigator.userAgent);
@@ -179,16 +179,20 @@ function makeWebDict(SR) {
         let started = false; lastReason = ''; whole = '';
         try { rec = new SR(); } catch (e) { return reject({ code: 'unavailable' }); }
         // Android 用「一句一停」比較穩（連續模式會重複字）；電腦用連續模式，講完自己按停
-        rec.lang = 'en-US'; rec.interimResults = true; rec.continuous = !droid; rec.maxAlternatives = 1;
+        rec.lang = 'en-US'; rec.interimResults = true; rec.continuous = !droid; rec.maxAlternatives = 5; alts = new Set();
         rec.onstart = () => { started = true; listening = true; DIAG.webMic = (DIAG.webMic || 0) + 1; emit('s', { state: 'listening' }); resolve(); };
-        rec.onresult = ev => { whole = join(ev.results); if (whole) emit('p', { text: whole }); };
+        rec.onresult = ev => {
+          whole = join(ev.results); if (whole) emit('p', { text: whole });
+          // 系統自己列出的「也可能是這樣」的其他聽法，留著比對哪些字它其實不確定
+          try { for (let i = ev.resultIndex; i < ev.results.length; i++) { const r = ev.results[i]; if (r.isFinal) for (let k = 1; k < r.length; k++) { const t = String(r[k]?.transcript || '').trim(); if (t) alts.add(t); } } } catch (e) {}
+        };
         rec.onerror = ev => {
           const c = ev.error, reason = (c === 'not-allowed' || c === 'service-not-allowed') ? 'not_granted' : (c === 'no-speech' || c === 'aborted') ? 'stopped' : 'unavailable';
           DIAG.webMicErr = String(c).slice(0, 24);
           lastReason = reason; if (!started) reject({ code: reason });
         };
         // 結束時才把整句交出去一次，避免重複
-        rec.onend = () => { listening = false; if (whole) { emit('f', { text: whole }); lastReason = ''; } emit('s', { state: 'idle', reason: lastReason || 'stopped' }); };
+        rec.onend = () => { listening = false; if (whole) { emit('f', { text: whole, alts: [...alts].slice(0, 12) }); lastReason = ''; } emit('s', { state: 'idle', reason: lastReason || 'stopped' }); };
         try { rec.start(); } catch (e) { reject({ code: 'unavailable' }); }
       });
     },
@@ -205,7 +209,7 @@ function makeWebDict(SR) {
 use('dictation').then(d => {
   if (!d && !window.claude?.use) { const SR = window.SpeechRecognition || window.webkitSpeechRecognition; if (SR) d = makeWebDict(SR); }
   dict = d;
-  if (d) { d.onPartial(p => Mic.partial(p.text)); d.onFinal(f => Mic.final(f.text)); d.onState(s => Mic.state(s)); }
+  if (d) { d.onPartial(p => Mic.partial(p.text)); d.onFinal(f => Mic.final(f.text, f.alts)); d.onState(s => Mic.state(s)); }
 });
 Promise.all([use('user'), use('db')]).then(async ([u, db]) => {
   if (!u || !db) return;
@@ -221,7 +225,7 @@ let voices = [];
 const loadVoices = () => { try { voices = speechSynthesis.getVoices().filter(v => /^en[-_]/i.test(v.lang)); } catch (e) {} };
 if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
 // 聲音檢查表：手機上聽不到聲音時，用來看是卡在哪一步（只記功能通不通，不記任何內容）
-const VER = '1221d';
+const VER = '1221e';
 const DIAG = { fileTry: 0, filePlay: 0, fileMiss: 0, fileErr: '', micTry: 0, micHeard: 0, micOk: 0, micEmpty: 0, micErr: '', micState: '', ttsTry: 0, ttsSpoke: 0, ttsDone: 0, ttsQuiet: 0, ttsHang: 0, ttsErr: '', ttsState: '', webTry: 0, webStart: 0, webSilent: 0, webErr: '' };
 let diagRef = null, onSpoke = null, diagT = 0;
 let sndOwned = false, sndOn = false, pendingSay = null, pendingAt = 0, ttsDenied = false;
@@ -481,18 +485,43 @@ async function sayLines(lines, rate, onLine) {
 }
 function stopAudio() { sayGen++; lineCb = null; webSeq++; pendingSay = null; try { FA.el?.pause(); } catch (e) {} waStop(); try { tts?.stop()?.catch?.(() => {}); } catch (e) {} try { speechSynthesis.cancel(); } catch (e) {} }
 
+// ───────── 抓出「系統猶豫過」的字 ─────────
+// 語音辨識會照上下文把聽不清楚的字「猜成對的」，所以光看最後的文字，念錯也常常全對。
+// 能用的線索有兩個：① 辨識過程中，某個字一開始被聽成別的字、後來才改掉；② 系統列出的其他可能聽法裡，那個位置是別的字。
+// 這兩種都算「不確定」，回傳 Map：最後的字 → 一開始聽成的字
+let DOUBT = null; // { text: 這次辨識的整句, map }
+function alignSubs(a, b) { // a（較早或其他的聽法）對到 b（最後結果）的某一段，回傳被換掉的字 [[b 的字, a 的字]]
+  const n = a.length, m = b.length; if (!n || !m) return [];
+  const D = Array.from({ length: n + 1 }, (_, i) => { const r = new Array(m + 1).fill(0); r[0] = i; return r; });
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) D[i][j] = Math.min(D[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1), D[i - 1][j] + 1, D[i][j - 1] + 1);
+  let j = 0; for (let k = 1; k <= m; k++) if (D[n][k] <= D[n][j]) j = k; // 一樣近時取後面的，才會算成「換了字」而不是「少了字」
+  if (D[n][j] > Math.max(1, n * 0.4)) return []; // 差太多＝系統整句重來，不拿來比
+  const out = []; let i = n;
+  while (i > 0 && j > 0) {
+    if (D[i][j] === D[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)) { if (a[i - 1] !== b[j - 1]) out.push([b[j - 1], a[i - 1]]); i--; j--; }
+    else if (D[i][j] === D[i - 1][j] + 1) i--; else j--;
+  }
+  return out;
+}
+function doubtOf(finalText, hist, alts) {
+  const map = new Map(), f = toks(finalText); if (!f.length) return map;
+  const add = (w, was) => { if (w === was || map.has(w)) return; if (w.startsWith(was) || was.startsWith(w)) return; map.set(w, was); }; // 字還沒說完（for → forgive）不算
+  for (const h of hist || []) { const a = toks(h).slice(0, -1); if (a.length) alignSubs(a, f).forEach(([w, was]) => add(w, was)); } // 最後一個字常常還沒說完，不比
+  for (const x of alts || []) { const a = toks(x); if (a.length) alignSubs(a, f).forEach(([w, was]) => add(w, was)); }
+  return map;
+}
 let dictLang = 'en'; // 平台聽寫沒指定語言時，會用使用者介面的語言（中文）去聽
 const Mic = {
-  on: false, buf: '', part: '', cb: null,
+  on: false, buf: '', part: '', cb: null, hist: [], alts: [],
   begin(cb) {
     if (!dict) { cb.onErr?.({ code: 'not_granted' }); return false; }
-    this.buf = ''; this.part = ''; this.cb = cb; this.on = true; stopAudio(); DIAG.micTry++;
+    this.buf = ''; this.part = ''; this.hist = []; this.alts = []; DOUBT = null; this.cb = cb; this.on = true; stopAudio(); DIAG.micTry++;
     let p; try { p = dictLang ? dict.start({ language: dictLang }) : dict.start(); } catch (e) { p = Promise.reject(e); }
     Promise.resolve(p).catch(e => { DIAG.micErr = String(errCode(e)).slice(0, 40); diagSave(); if (this.cb !== cb) return; this.on = false; this.cb = null; cb.onErr?.(e); });
     return true;
   },
-  partial(t) { if (!this.on) return; DIAG.micHeard++; this.part = t || ''; this.cb?.onText?.((this.buf + ' ' + this.part).trim()); },
-  final(t) { if (!this.on) return; DIAG.micHeard++; this.buf = (this.buf + ' ' + (t || '')).trim(); this.part = ''; this.cb?.onText?.(this.buf); },
+  partial(t) { if (!this.on) return; DIAG.micHeard++; this.part = t || ''; const now = (this.buf + ' ' + this.part).trim(); if (now && this.hist[this.hist.length - 1] !== now && this.hist.length < 200) this.hist.push(now); this.cb?.onText?.(now); },
+  final(t, alts) { if (!this.on) return; DIAG.micHeard++; this.buf = (this.buf + ' ' + (t || '')).trim(); this.part = ''; if (Array.isArray(alts)) this.alts.push(...alts); this.cb?.onText?.(this.buf); },
   state(s) {
     DIAG.micState = String(s?.state || '') + (s?.reason ? ':' + s.reason : '');
     if (s?.state !== 'idle' || !this.on) return;
@@ -501,7 +530,7 @@ const Mic = {
       const cb = this.cb; this.on = false; this.cb = null; DIAG.micErr = String(s.reason); diagSave(); cb?.onErr?.({ code: s.reason });
     } else this.finish();
   },
-  finish() { this.on = false; const cb = this.cb; this.cb = null; const t = (this.buf + ' ' + this.part).trim(); if (t) DIAG.micOk++; else { DIAG.micEmpty++; diagSave(); } cb?.onEnd?.(t); },
+  finish() { this.on = false; const cb = this.cb; this.cb = null; const t = (this.buf + ' ' + this.part).trim(); if (t) DIAG.micOk++; else { DIAG.micEmpty++; diagSave(); } DOUBT = t ? { text: t, map: doubtOf(t, this.hist, this.alts) } : null; if (DOUBT?.map.size) DIAG.micDoubt = (DIAG.micDoubt || 0) + 1; cb?.onEnd?.(t); },
   async end() { if (!this.on) return; try { await dict.stop(); } catch (e) {} if (this.on) this.finish(); },
   cancel() { if (this.on) { this.cb = null; this.on = false; try { dict?.stop(); } catch (e) {} } }
 };
@@ -600,16 +629,18 @@ function wordForms(w) {
 const sameTyped = (a, b) => toks(a).join(' ') === toks(b).join(' ') || [a, b].map(s => String(s).toLowerCase().replace(/['’`]/g, '').replace(/[^a-z0-9]+/g, ' ').trim()).reduce((x, y) => x === y);
 function match(target, said) {
   const pool = {}; toks(said).forEach(w => pool[w] = (pool[w] || 0) + 1);
+  const doubt = DOUBT && DOUBT.text === said ? DOUBT.map : null; // 只有「這次麥克風聽到的那一句」才套用
   let hit = 0, total = 0;
   const marks = String(target).split(/\s+/).map(orig => {
     const sub = toks(orig); if (!sub.length) return [orig, 1];
-    total += sub.length; let ok = true;
-    sub.forEach(w => { if (pool[w] > 0) { pool[w]--; hit++; } else ok = false; });
-    return [orig, ok];
+    total += sub.length; let ok = true, was;
+    sub.forEach(w => { if (pool[w] > 0) { pool[w]--; if (doubt?.has(w)) { hit += 0.5; was = doubt.get(w); } else hit++; } else ok = false; });
+    return ok && was !== undefined ? [orig, ok, was] : [orig, ok];
   });
   return { score: total ? hit / total : 0, marks };
 }
-const markHtml = m => m.marks.map(([w, ok]) => `<span class="${ok ? 'w-ok' : 'w-miss'}">${esc(w)}</span>`).join(' ');
+// 綠色＝聽得很清楚；橘色＝系統猶豫過（一開始聽成別的字，後來才猜成對的）；紅色刪除線＝沒聽到
+const markHtml = m => m.marks.map(([w, ok, was]) => `<span class="${!ok ? 'w-miss' : was !== undefined ? 'w-doubt' : 'w-ok'}"${was ? ` title="一開始聽成 ${esc(was)}"` : ''}>${esc(w)}</span>`).join(' ');
 const wc = s => toks(s).length;
 
 function pickFresh(pool, n, ns = '') {
@@ -1083,11 +1114,34 @@ const SOUND_TIPS = [
   [/[tdkpg]$/i, '字尾子音：輕輕收出來'],
 ];
 function coach(el, target, said, m, free) { // free：不是照著念，可能是換了說法
-  const missed = [...new Set(m.marks.filter(([, ok]) => !ok).map(([w]) => w.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '')).filter(Boolean))].slice(0, 4);
+  const clean = w => w.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '');
+  const seen = new Set(), rows = [];
+  m.marks.forEach(([w, ok, was]) => { const c = clean(w); if (!c || seen.has(c.toLowerCase()) || (ok && was === undefined)) return; seen.add(c.toLowerCase()); rows.push({ w: c, was: ok ? was : null, miss: !ok }); });
+  rows.sort((a, b) => b.miss - a.miss); rows.splice(5);
+  const missed = rows.map(r => r.w);
   const tipOf = w => SOUND_TIPS.find(([re]) => re.test(w))?.[1] || '慢慢念，每個音節都念出來';
-  el.innerHTML = `${missed.length ? `<div class="tip" style="text-align:start"><b>${free ? '範例裡這幾個字沒聽到（沒說到，或沒念清楚），點一下聽慢速：' : '這幾個字電腦沒聽清楚，點一下聽慢速：'}</b>${missed.map((w, k) => `<div class="row" style="flex-wrap:nowrap;margin-top:8px"><button class="ghost" data-w="${k}" style="flex:none">🔊 ${esc(w)}</button><span class="muted">${esc(tipOf(w))}</span></div>`).join('')}</div>`
-    : '<p class="muted">每個字都聽得懂！下一步：模仿原音的快慢和高低起伏。</p>'}
+  const hasDoubt = rows.some(r => !r.miss), hasMiss = rows.some(r => r.miss);
+  const head = free ? '範例裡這幾個字沒聽到或不夠清楚，點一下聽慢速：' : hasMiss && hasDoubt ? '紅色的字沒聽到，橘色的字不夠清楚（系統是用猜的）。點一下聽慢速：' : hasDoubt ? '橘色的字不夠清楚（系統一開始聽成別的字，是用猜的才對）。點一下聽慢速：' : '這幾個字電腦沒聽清楚，點一下聽慢速：';
+  el.innerHTML = `${rows.length ? `<div class="tip" style="text-align:start"><b>${head}</b>${rows.map((r, k) => `<div class="row" style="margin-top:8px;align-items:center"><button class="ghost" data-w="${k}" style="flex:none">🔊 ${esc(r.w)}</button>${dict ? `<button class="ghost" data-one="${k}" style="flex:none" aria-label="單獨念 ${esc(r.w)}">🎤</button>` : ''}<span class="muted" style="flex:1 1 100%">${r.was ? `<b class="w-doubt" style="text-decoration:none">聽起來像「${esc(r.was)}」</b>・` : ''}${esc(tipOf(r.w))}<span data-oneres="${k}"></span></span></div>`).join('')}${dict ? '<p class="muted" style="margin:8px 0 0">按 🎤 只念那一個字：單獨一個字時系統沒辦法靠前後文猜，最能看出有沒有念對。</p>' : ''}</div>`
+    : `<p class="muted">每個字都聽得懂！下一步：模仿原音的快慢和高低起伏。</p>`}
     ${ai && missed.length ? `<button class="ghost" data-more>請 ${PN()} 給更細的建議</button><div class="tip" data-adv style="white-space:pre-wrap;text-align:start" hidden></div>` : ''}`;
+  // 單獨念一個字：沒有前後文可以猜，聽成什麼就是什麼
+  el.querySelectorAll('[data-one]').forEach(b => b.onclick = () => {
+    const k = +b.dataset.one, w = rows[k].w, out = $(`[data-oneres="${k}"]`, el); let tm = null;
+    if (Mic.on) { Mic.end(); return; }
+    const done = html => { clearTimeout(tm); b.classList.remove('pri'); if (out) out.innerHTML = html; };
+    const ok = Mic.begin({
+      onText: t => { if (out) out.textContent = `　${t}`; },
+      onEnd: t => {
+        if (!t) return done('<br><span class="muted">沒聽到，再按一次 🎤</span>');
+        const got = toks(t), want = toks(w);
+        const hit = want.every(x => got.includes(x)), sure = hit && !(DOUBT?.text === t && want.some(x => DOUBT.map.has(x)));
+        done(hit ? (sure ? '<br><b class="w-ok">✓ 單獨念也聽得出來</b>' : `<br><b class="w-doubt" style="text-decoration:none">△ 聽得出來，但系統猶豫了一下</b>`) : `<br><b class="w-miss" style="text-decoration:none">✗ 系統聽成「${esc(t)}」</b>，聽一次慢速再試`);
+      },
+      onErr: () => done('<br><span class="muted">麥克風沒啟動，再按一次</span>')
+    });
+    if (ok) { b.classList.add('pri'); if (out) out.innerHTML = '<br><span class="muted">請念這個字…</span>'; tm = setTimeout(() => Mic.end(), 5000); }
+  });
   el.querySelectorAll('[data-w]').forEach(b => b.onclick = () => say(missed[+b.dataset.w], 0.7));
   const more = $('[data-more]', el);
   if (more) more.onclick = async () => {
