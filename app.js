@@ -225,7 +225,7 @@ let voices = [];
 const loadVoices = () => { try { voices = speechSynthesis.getVoices().filter(v => /^en[-_]/i.test(v.lang)); } catch (e) {} };
 if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
 // 聲音檢查表：手機上聽不到聲音時，用來看是卡在哪一步（只記功能通不通，不記任何內容）
-const VER = '1221e';
+const VER = '1221f';
 const DIAG = { fileTry: 0, filePlay: 0, fileMiss: 0, fileErr: '', micTry: 0, micHeard: 0, micOk: 0, micEmpty: 0, micErr: '', micState: '', ttsTry: 0, ttsSpoke: 0, ttsDone: 0, ttsQuiet: 0, ttsHang: 0, ttsErr: '', ttsState: '', webTry: 0, webStart: 0, webSilent: 0, webErr: '' };
 let diagRef = null, onSpoke = null, diagT = 0;
 let sndOwned = false, sndOn = false, pendingSay = null, pendingAt = 0, ttsDenied = false;
@@ -674,7 +674,8 @@ const WMAP = {};
 C.forEach((W, wi) => W.days.forEach((dd, di) => [...dd.words, ...(dd.advWords || []), ...(dd.midWords || [])].forEach(x => { if (!WMAP[x.w]) WMAP[x.w] = { ...x, wk: wi + 1, dn: di + 1 }; })));
 // 句子的中文意思對照（句子本、單字本用）：課程裡有的句子都查得到
 const ZHMAP = new Map();
-const zhAdd = (en, zh) => { if (en && zh) ZHMAP.set(String(en).trim().toLowerCase(), zh); };
+const ZHEN = new Map(); // 小寫 → 原本的大小寫
+const zhAdd = (en, zh) => { if (en && zh) { const k = String(en).trim().toLowerCase(); ZHMAP.set(k, zh); ZHEN.set(k, String(en).trim()); } };
 C.forEach(W => W.days.forEach(d => {
   [d.words, d.advWords, d.midWords].forEach(l => (l || []).forEach(x => zhAdd(x.ex, x.exzh)));
   [d.phrases, d.advPhrases].forEach(l => (l || []).forEach(x => zhAdd(x.en, x.zh)));
@@ -1760,6 +1761,25 @@ function screenSentences() {
   });
   return out.slice(0, 12);
 }
+// 問不到 Claude 時（例如網頁版）：先用課程裡現成的中文意思回答
+function localAnswer(q) {
+  const norm = s => toks(s).join(' ');
+  const nq = norm(q), pad = ' ' + nq + ' ', out = [];
+  if (!nq) return out;
+  let whole = ZHMAP.get(q.trim().toLowerCase());
+  const part = [];
+  if (!whole) for (const [en, zh] of ZHMAP) {
+    const n = norm(en);
+    if (n === nq) { whole = zh; break; }
+    if (n.length >= 8 && pad.includes(' ' + n + ' ')) part.push([en, zh]);
+  }
+  if (whole) out.push('意思：' + whole);
+  else part.sort((a, b) => b[0].length - a[0].length).slice(0, 2).forEach(([en, zh]) => out.push(`${ZHEN.get(en) || en}\n→ ${zh}`));
+  Object.values(WMAP).filter(x => x.zh && pad.includes(' ' + norm(x.w) + ' '))
+    .sort((a, b) => b.w.length - a.w.length).slice(0, 4)
+    .forEach(x => out.push(`${x.w}：${x.zh}${x.ex ? `\n例：${x.ex}${x.exzh ? `（${x.exzh}）` : ''}` : ''}`));
+  return out;
+}
 let askStop = null;
 function askOtto() {
   stopAudio();
@@ -1780,7 +1800,9 @@ async function askAnswer(q) {
 """${q}"""
 如果是英文句子或片語：先用一行寫出自然的中文意思，再挑 1 到 3 個值得學的片語解釋，每個附一個短例句和中文。如果是問題：直接回答。回答要簡短好懂，少用文法術語，只用純文字，不要用星號或井號排版。${TW}`;
   const manual = () => {
-    box.innerHTML = `這裡連不到 Claude。可以複製問題，貼到 ChatGPT 問。<div class="row" style="margin-top:8px"><button id="acp">複製問題</button><a href="https://chatgpt.com" target="_blank" rel="noopener">打開 ChatGPT</a></div>`;
+    const loc = localAnswer(q);
+    const why = IN_ART ? '這裡連不到 Claude。' : '這個網頁版不能直接問 Claude。';
+    box.innerHTML = `${loc.length ? `${esc(loc.join('\n\n'))}\n\n<span class="muted">以上是課程裡現成的解釋。想問更細的：</span>` : `${why}課程裡也查不到這一句。`}可以複製問題，貼到 Claude 或 ChatGPT 問。<div class="row" style="margin-top:8px"><button id="acp">複製問題</button><a href="https://claude.ai/new" target="_blank" rel="noopener">打開 Claude</a><a href="https://chatgpt.com" target="_blank" rel="noopener">打開 ChatGPT</a></div>`;
     $('#acp').onclick = async () => {
       try { await navigator.clipboard.writeText(prompt); toast('複製好了'); }
       catch (e) { $('#aq').value = prompt; $('#aq').select(); toast('請長按文字框自己複製'); }
