@@ -225,7 +225,7 @@ let voices = [];
 const loadVoices = () => { try { voices = speechSynthesis.getVoices().filter(v => /^en[-_]/i.test(v.lang)); } catch (e) {} };
 if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
 // 聲音檢查表：手機上聽不到聲音時，用來看是卡在哪一步（只記功能通不通，不記任何內容）
-const VER = '1221f';
+const VER = '1227a';
 const DIAG = { fileTry: 0, filePlay: 0, fileMiss: 0, fileErr: '', micTry: 0, micHeard: 0, micOk: 0, micEmpty: 0, micErr: '', micState: '', ttsTry: 0, ttsSpoke: 0, ttsDone: 0, ttsQuiet: 0, ttsHang: 0, ttsErr: '', ttsState: '', webTry: 0, webStart: 0, webSilent: 0, webErr: '' };
 let diagRef = null, onSpoke = null, diagT = 0;
 let sndOwned = false, sndOn = false, pendingSay = null, pendingAt = 0, ttsDenied = false;
@@ -799,7 +799,8 @@ function home() {
   ({ map: mapPage, island: islandPage, scene: scenePage, today: todayPage })[view.name]();
 }
 function go(v) { view = v; home(); window.scrollTo({ top: v.name === 'map' ? 0 : $('#app').offsetTop - 8 }); }
-const reached = () => Math.max(S.lessonN || 1, S.farthest || 1); // 第幾個場景已經打開（85 代表全部走完）
+const reached = () => Math.max(S.lessonN || 1, S.farthest || 1); // 實際走到第幾個場景（85 代表全部走完）
+const openUpTo = () => C.length * 7; // 使用者要求：所有週、所有場景一律打開，不上鎖（進度標記仍照 reached()）
 const lockSvg = `<svg class="lock" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3" fill="currentColor"/><path d="M8 10V7a4 4 0 0 1 8 0v3" fill="none" stroke="currentColor" stroke-width="2.4"/></svg>`;
 function retestCard() {
   const day = S.start ? between(S.start, today()) + 1 : 1;
@@ -848,7 +849,7 @@ function mapPage() {
   app.innerHTML = `<div class="wrap"><div class="row" style="justify-content:flex-end;margin-bottom:10px"><button class="ghost" id="cfg">⚙️ 設定（改名、健檢）</button></div>${retestCard()}
     <div class="card"><div class="row" style="justify-content:space-between"><div><h3 style="margin:0">今天的任務</h3><p class="muted" style="margin:0">第 ${ls.wn} 週・${esc(ls.boss ? '本週大魔王' : ls.day.scene)}</p></div><button class="pri" id="today">${d.done.length ? '繼續' : '出發'}</button></div></div>
     ${seaHtml(C.map((w, i) => {
-      const open = i * 7 + 1 <= max, done = Math.max(0, Math.min(7, max - 1 - i * 7));
+      const open = i * 7 + 1 <= openUpTo(), done = Math.max(0, Math.min(7, max - 1 - i * 7));
       return { img: weekIsle(i + 1), name: `${i + 1}. ${w.title}`, open, now: i + 1 === nowW, tag: !open ? '' : done >= 7 ? '★ 走完了' : `${done}／7` };
     }))}
     <div class="row" style="justify-content:center;margin-top:12px"><button class="ghost" id="all">單字本和句子本</button></div></div>`;
@@ -859,7 +860,7 @@ function mapPage() {
   placeOtter('map', nowW - 1);
   app.querySelectorAll('[data-i]').forEach(b => b.onclick = () => {
     const i = +b.dataset.i;
-    if (i * 7 + 1 > reached()) return toast(`先走完第 ${i} 週的島，這座就會打開`);
+    if (i * 7 + 1 > openUpTo()) return toast(`先走完第 ${i} 週的島，這座就會打開`);
     swimTo('map', i, () => go({ name: 'island', wn: i + 1 }));
   });
 }
@@ -870,7 +871,7 @@ function islandPage() {
   app.innerHTML = `<div class="wrap">${backBtn('小島地圖')}
     <h2 style="margin:0 0 10px">第 ${wn} 週「${esc(W.title)}」</h2>
     ${seaHtml(Array.from({ length: 7 }, (_, k) => {
-      const L = first + k, open = L <= max || L === todayL;
+      const L = first + k, open = L <= openUpTo() || L === todayL;
       return { img: dayIsle(wn, k), name: k === 6 ? '本週大魔王' : W.days[k].scene, open, now: L === todayL, tag: L === todayL ? '今天' : open && L < max ? '✓ 走過了' : '' };
     }))}</div>`;
   $('#back').onclick = () => go({ name: 'map' });
@@ -878,7 +879,7 @@ function islandPage() {
   placeOtter(key, cur);
   app.querySelectorAll('[data-i]').forEach(b => b.onclick = () => {
     const i = +b.dataset.i, L = first + i;
-    if (L !== todayL && L > reached()) return toast('先完成前一站，這裡就會打開');
+    if (L !== todayL && L > openUpTo()) return toast('先完成前一站，這裡就會打開');
     swimTo(key, i, () => {
       if (L === todayL) return go({ name: 'today' });
       const boss = lessonOf(L).boss;
