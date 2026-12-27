@@ -148,9 +148,34 @@ use('tts').then(t => {
     else Promise.resolve(p).then(own => { sndOwned = !!own; DIAG.sndOwned = sndOwned; if (!own) slot?.remove(); }, () => slot?.remove());
   } catch (e) { slot?.remove(); }
 });
+// 網頁版（不在 Claude 裡）：透過自己的中繼站問 Claude（金鑰藏在中繼站），要先在設定輸入通關密語
+const RELAY_URL = 'https://otter-ask.lisa0717607.workers.dev';
+const PASS_KEY = 'otterEars.askPass';
+const getPass = () => { try { return localStorage.getItem(PASS_KEY) || ''; } catch (e) { return ''; } };
+function relayAI() {
+  const call = async (prompt, json, signal) => {
+    let r;
+    try { r = await fetch(RELAY_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt, pass: getPass(), json: !!json }), signal }); }
+    catch (e) { if (e?.name === 'AbortError') throw e; throw Object.assign(new Error('network'), { code: 'network' }); }
+    const d = await r.json().catch(() => ({}));
+    if (r.status === 401) {
+      try { localStorage.removeItem(PASS_KEY); } catch (e) {}
+      toast('通關密語不對，請到設定重新輸入');
+      throw Object.assign(new Error('pass'), { code: 'not_granted' });
+    }
+    if (!r.ok) throw Object.assign(new Error(d.error || 'relay'), { code: d.error || 'relay' });
+    if (d.refusal) throw Object.assign(new Error('refusal'), { code: 'refusal' });
+    return d.text || '';
+  };
+  const f = async (prompt, o = {}) => { const text = await call(prompt, false, o.signal); o.onText?.({ text }); return { text }; };
+  f.json = async (prompt, o = {}) => JSON.parse((await call(prompt, true, o.signal)).trim().replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, ''));
+  f.relay = true;
+  return f;
+}
+const relayOn = () => !IN_ART && !!RELAY_URL && !!getPass();
 let flipAt = 0;
 use('sample').then(s => {
-  ai = s;
+  ai = s || (relayOn() ? relayAI() : null);
   // 首頁先畫好時還不知道能不能用 Otto，拿到後重畫一次，任務卡片才會是當天的情境
   if (ai && onHome && S.placed) { if (Date.now() - flipAt < 3000) plan().shown = false; home(); }
 });
@@ -225,7 +250,7 @@ let voices = [];
 const loadVoices = () => { try { voices = speechSynthesis.getVoices().filter(v => /^en[-_]/i.test(v.lang)); } catch (e) {} };
 if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
 // 聲音檢查表：手機上聽不到聲音時，用來看是卡在哪一步（只記功能通不通，不記任何內容）
-const VER = '1227a';
+const VER = '1227b';
 const DIAG = { fileTry: 0, filePlay: 0, fileMiss: 0, fileErr: '', micTry: 0, micHeard: 0, micOk: 0, micEmpty: 0, micErr: '', micState: '', ttsTry: 0, ttsSpoke: 0, ttsDone: 0, ttsQuiet: 0, ttsHang: 0, ttsErr: '', ttsState: '', webTry: 0, webStart: 0, webSilent: 0, webErr: '' };
 let diagRef = null, onSpoke = null, diagT = 0;
 let sndOwned = false, sndOn = false, pendingSay = null, pendingAt = 0, ttsDenied = false;
@@ -1802,7 +1827,7 @@ async function askAnswer(q) {
 如果是英文句子或片語：先用一行寫出自然的中文意思，再挑 1 到 3 個值得學的片語解釋，每個附一個短例句和中文。如果是問題：直接回答。回答要簡短好懂，少用文法術語，只用純文字，不要用星號或井號排版。${TW}`;
   const manual = () => {
     const loc = localAnswer(q);
-    const why = IN_ART ? '這裡連不到 Claude。' : '這個網頁版不能直接問 Claude。';
+    const why = IN_ART ? '這裡連不到 Claude。' : RELAY_URL && !getPass() ? '到「設定」輸入通關密語，就能直接問 Claude。' : '現在連不到 Claude。';
     box.innerHTML = `${loc.length ? `${esc(loc.join('\n\n'))}\n\n<span class="muted">以上是課程裡現成的解釋。想問更細的：</span>` : `${why}課程裡也查不到這一句。`}可以複製問題，貼到 Claude 或 ChatGPT 問。<div class="row" style="margin-top:8px"><button id="acp">複製問題</button><a href="https://claude.ai/new" target="_blank" rel="noopener">打開 Claude</a><a href="https://chatgpt.com" target="_blank" rel="noopener">打開 ChatGPT</a></div>`;
     $('#acp').onclick = async () => {
       try { await navigator.clipboard.writeText(prompt); toast('複製好了'); }
@@ -1818,7 +1843,7 @@ async function askAnswer(q) {
   } catch (e) {
     if (ctl !== askStop || ctl.signal.aborted) return;
     if (e?.code === 'not_granted') { ai = null; return manual(); }
-    box.textContent = '現在問不到，等一下再點一次。';
+    box.textContent = e?.code === 'daily_cap' ? '今天的提問次數用完了，明天再問。' : e?.code === 'refusal' ? '這題 Claude 不回答，換個問法試試。' : '現在問不到，等一下再點一次。';
   }
 }
 $('#ask').onclick = askOtto;
@@ -1989,6 +2014,7 @@ function settings() {
   modal(`<h2>設定</h2><p><b>海獺的名字</b></p><div class="row" style="flex-wrap:nowrap;margin-bottom:10px"><input id="pn" maxlength="12" placeholder="Otto" value="${esc(S.pet || '')}" style="flex:1;min-width:0"><button class="pri" id="pnsave" style="flex:none">改名</button></div><p><b>聽力等級</b></p>${lvRow('L')}<p style="margin-top:10px"><b>口說等級</b></p>${lvRow('S')}
     <div class="row" style="margin-top:10px"><button id="sndtest">🔊 測試聲音</button><button id="sndbeep">🔔 嗶一聲</button><button class="ghost" id="sndhelp">聽不到聲音？</button><button class="ghost" id="sndsrc">${forceFile ? '聲音來源：一律用錄好的' : '聲音來源：自動'}</button></div><p id="sndres" class="muted" role="status" style="word-break:break-all"></p>
     <p class="muted" style="margin-top:10px">版本 ${VER}・念英文：${fileFirst() && FA.idx ? '錄好的聲音' : tts ? 'Claude 語音' + (sndOwned ? (sndOn ? '（聲音已打開）' : '（聲音還沒打開，請點左下角的喇叭）') : '') : ttsDenied ? '朗讀被關掉了' : '瀏覽器內建語音'}・聽你說：${dict ? (dict.web ? '可以（用瀏覽器內建辨識）' : '可以') : '這個網頁不能直接用麥克風（改用電腦或手機鍵盤的語音輸入，再按檢查）'}・${PN()} 對話：${ai ? '可以' : '目前無法使用（任務對話用寫好的劇本）'}</p>
+    ${!IN_ART && RELAY_URL ? `<p style="margin-top:10px"><b>直接問 Claude 的通關密語</b>（只存在這台裝置）</p><div class="row" style="flex-wrap:nowrap"><input id="apass" type="password" autocomplete="off" placeholder="${getPass() ? '已設定好；要改再輸入' : '輸入通關密語'}" style="flex:1;min-width:0"><button class="pri" id="apsave" style="flex:none">儲存</button></div>` : ''}
     ${C.length ? `<p style="margin-top:10px"><b>課程進度</b>（出發時間改了，可以直接跳週）</p><div class="road jump">${C.map((w, i) => `<button data-wk="${i + 1}" title="${esc(w.title)}" class="${lessonOf(S.lessonN || 1)?.wn === i + 1 ? 'now' : ''}">${i + 1}</button>`).join('')}</div><p class="muted" id="wkname" style="margin:4px 0 0">目前：第 ${lessonOf(S.lessonN || 1)?.wn} 週「${esc(lessonOf(S.lessonN || 1)?.W.title || '')}」</p>` : ''}
     <div class="row" style="margin-top:10px"><button id="rt">重新做分級健檢</button><button class="ghost" id="rs">重設所有進度</button><button class="pri" id="cl">關閉</button></div>`);
   $('#sndtest').onclick = async () => {
@@ -2010,6 +2036,12 @@ function settings() {
     S.lessonN = (+b.dataset.wk - 1) * 7 + 1; const t = today();
     if (S.days[t]) { if (!S.days[t].done.length) delete S.days[t]; else S.days[t].adv = true; } // 今天已玩過的，不要在完成時把跳週蓋回去
     save(); settings(); renderStats();
+  });
+  $('#apsave') && ($('#apsave').onclick = () => {
+    const v = $('#apass').value.trim();
+    if (!v) return toast('先輸入通關密語');
+    try { localStorage.setItem(PASS_KEY, v); } catch (e) { return toast('這個瀏覽器存不了，請換一般模式'); }
+    ai = relayAI(); toast(`存好了，現在可以直接問 ${petName()}`); settings();
   });
   $('#pnsave').onclick = () => { setPet($('#pn').value); toast(`好，以後叫 ${petName()}`); settings(); };
   $('#rt').onclick = () => { closeModal(); placement(0); };
