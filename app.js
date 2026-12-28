@@ -232,9 +232,13 @@ function makeWebDict(SR) {
   };
 }
 use('dictation').then(d => {
-  if (!d && !window.claude?.use) { const SR = window.SpeechRecognition || window.webkitSpeechRecognition; if (SR) d = makeWebDict(SR); }
-  dict = d;
-  if (d) { d.onPartial(p => Mic.partial(p.text)); d.onFinal(f => Mic.final(f.text, f.alts)); d.onState(s => Mic.state(s)); }
+  // 瀏覽器內建辨識會多給「也可能是這樣」的聽法，才標得出念不清楚的字，所以有就優先用。
+  // Claude 頁面裡（宣告了 speech）也先用它；不能用時（例如在 Claude App 裡）再換成 Claude 的聽寫。
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const hook = x => { x.onPartial(p => Mic.partial(p.text)); x.onFinal(f => Mic.final(f.text, f.alts)); x.onState(s => Mic.state(s)); };
+  const w = SR ? makeWebDict(SR) : null;
+  if (w) { hook(w); if (d) { hook(d); w.backup = d; } dict = w; }
+  else { dict = d; if (d) hook(d); }
 });
 Promise.all([use('user'), use('db')]).then(async ([u, db]) => {
   if (!u || !db) return;
@@ -250,7 +254,7 @@ let voices = [];
 const loadVoices = () => { try { voices = speechSynthesis.getVoices().filter(v => /^en[-_]/i.test(v.lang)); } catch (e) {} };
 if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
 // 聲音檢查表：手機上聽不到聲音時，用來看是卡在哪一步（只記功能通不通，不記任何內容）
-const VER = '1227b';
+const VER = '1228a';
 const DIAG = { fileTry: 0, filePlay: 0, fileMiss: 0, fileErr: '', micTry: 0, micHeard: 0, micOk: 0, micEmpty: 0, micErr: '', micState: '', ttsTry: 0, ttsSpoke: 0, ttsDone: 0, ttsQuiet: 0, ttsHang: 0, ttsErr: '', ttsState: '', webTry: 0, webStart: 0, webSilent: 0, webErr: '' };
 let diagRef = null, onSpoke = null, diagT = 0;
 let sndOwned = false, sndOn = false, pendingSay = null, pendingAt = 0, ttsDenied = false;
@@ -577,7 +581,8 @@ function speakBox(el, o = {}) {
           clearTimeout(tm); b.classList.remove('on'); o.onFail?.();
           const code = errCode(e);
           if (code === 'unavailable' && dictLang) { dictLang = ''; lab.textContent = '麥克風剛才沒啟動，請再按一次'; return; } // 指定英文不行的話，下一次不指定語言再試
-          if (code === 'not_granted' || code === 'unavailable') { dict = null; toast(code === 'not_granted' ? '麥克風沒有被允許，改用語音輸入的框' : '這裡不能直接用麥克風，改用語音輸入的框'); speakBox(el, o); }
+          if ((code === 'not_granted' || code === 'unavailable') && dict?.backup) { dict = dict.backup; dictLang = 'en'; DIAG.micBackup = 1; lab.textContent = '換另一種方式聽，請再按一次麥克風'; return; }
+          if (code === 'not_granted' || code === 'unavailable') { dict = null; toast(code === 'not_granted' ? '麥克風沒有被允許，改用語音輸入的框' : IN_ART ? 'Claude App 裡不能用麥克風，用手機的 Chrome 開這個網址就可以' : '這裡不能直接用麥克風，改用語音輸入的框'); speakBox(el, o); }
           else if (code !== 'stopped' && ++miss >= 2) fallback();
           else lab.textContent = '麥克風沒有啟動，再按一次試試看';
         }
